@@ -2,14 +2,41 @@
 <html lang="zh-CN">
 <head>
   <meta charset="UTF-8" />
-  <title>Google 登录</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>登录 Gemini</title>
   <script type="text/javascript" src="https://appsforoffice.microsoft.com/lib/1/hosted/office.js"></script>
   <style>
-    body { font-family: "Microsoft YaHei", sans-serif; display: flex; align-items: center; justify-content: center; height: 100vh; margin: 0; color: #444; font-size: 14px; }
+    * { box-sizing: border-box; }
+    body {
+      font-family: "Segoe UI", "Microsoft YaHei", sans-serif;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      height: 100vh;
+      margin: 0;
+      padding: 20px;
+      color: #374151;
+      background: #ffffff;
+      font-size: 14px;
+      text-align: center;
+    }
+    .spinner {
+      width: 28px;
+      height: 28px;
+      border: 3px solid #e5e7eb;
+      border-top-color: #4285f4;
+      border-radius: 50%;
+      animation: spin 0.8s linear infinite;
+      margin-bottom: 14px;
+    }
+    @keyframes spin { to { transform: rotate(360deg); } }
+    #msg { line-height: 1.5; max-width: 320px; }
   </style>
 </head>
 <body>
-  <div id="msg">正在跳转到 Google 登录页面...</div>
+  <div id="spinner" class="spinner"></div>
+  <div id="msg">正在连接 Google 账号授权...</div>
   <script>
     const CLIENT_ID = "239376095767-eg971hcjt1ue6s9t4qkrjms04m1hkd7v.apps.googleusercontent.com";
     const SCOPES = [
@@ -24,44 +51,102 @@
     const queryParams = new URLSearchParams(window.location.search);
     const accessToken = hashParams.get("access_token");
     const authError = hashParams.get("error") || queryParams.get("error");
+    const oauthState = hashParams.get("state") || queryParams.get("mode") || "";
+
+    function notifyParent(payload) {
+      const json = JSON.stringify(payload);
+      if (oauthState === "silent" && window.parent && window.parent !== window) {
+        window.parent.postMessage({ source: "gemini-silent-oauth", payload }, window.location.origin);
+        return;
+      }
+      let sent = false;
+      try {
+        if (window.Office && Office.context && Office.context.ui && typeof Office.context.ui.messageParent === "function") {
+          Office.context.ui.messageParent(json);
+          sent = true;
+        }
+      } catch (_) {}
+
+      try {
+        if (window.opener && !window.opener.closed) {
+          window.opener.postMessage({ source: "gemini-popup-oauth", payload }, window.location.origin);
+          sent = true;
+          setTimeout(() => window.close(), 200);
+        }
+      } catch (_) {}
+
+      return sent;
+    }
 
     if (authError) {
-      document.getElementById("msg").textContent = "登录取消或失败：" + authError;
-      Office.onReady(() => {
-        Office.context.ui.messageParent(JSON.stringify({ type: "google-auth-error", error: authError }));
-      });
+      document.getElementById("spinner").style.display = "none";
+      document.getElementById("msg").textContent = "登录取消或未完成：" + authError;
+      const errPayload = { type: "google-auth-error", error: authError };
+      if (oauthState === "silent") {
+        notifyParent(errPayload);
+      } else if (window.Office && typeof Office.onReady === "function") {
+        Office.onReady(() => notifyParent(errPayload));
+      } else {
+        notifyParent(errPayload);
+      }
     } else if (accessToken) {
-      document.getElementById("msg").textContent = "登录成功，正在获取账号信息...";
       const expiresIn = Number(hashParams.get("expires_in") || 3600);
+      const expiresAt = Date.now() + expiresIn * 1000 - 60000;
 
-      Office.onReady(async () => {
-        try {
-          const res = await fetch("https://www.googleapis.com/oauth2/v3/userinfo", {
-            headers: { Authorization: "Bearer " + accessToken }
-          });
-          const profile = res.ok ? await res.json() : {};
-          Office.context.ui.messageParent(JSON.stringify({
+      if (oauthState === "silent") {
+        notifyParent({
+          type: "google-auth-success",
+          accessToken,
+          expiresIn,
+          expiresAt
+        });
+      } else {
+        document.getElementById("msg").textContent = "授权成功，正在同步账号信息...";
+        const finishInteractive = async () => {
+          let profile = {};
+          try {
+            const res = await fetch("https://www.googleapis.com/oauth2/v3/userinfo", {
+              headers: { Authorization: "Bearer " + accessToken }
+            });
+            if (res.ok) profile = await res.json();
+          } catch (_) {}
+
+          notifyParent({
             type: "google-auth-success",
             accessToken,
-            expiresAt: Date.now() + expiresIn * 1000,
+            expiresIn,
+            expiresAt,
             email: profile.email || "",
             name: profile.name || "Google 用户",
             picture: profile.picture || ""
-          }));
-        } catch (err) {
-          Office.context.ui.messageParent(JSON.stringify({ type: "google-auth-error", error: err.message }));
+          });
+        };
+
+        if (window.Office && typeof Office.onReady === "function") {
+          Office.onReady(finishInteractive);
+        } else {
+          finishInteractive();
         }
-      });
+      }
     } else {
-      // 首次打开弹窗：跳转到 Google 官方 OAuth 授权页
+      const mode = queryParams.get("mode") || "interactive";
+      const loginHint = queryParams.get("login_hint") || "";
+      const promptMode = mode === "silent" ? "none" : (queryParams.get("prompt") || "select_account");
       const redirectUri = window.location.origin + window.location.pathname;
-      const authUrl =
+
+      let authUrl =
         "https://accounts.google.com/o/oauth2/v2/auth" +
         "?client_id=" + encodeURIComponent(CLIENT_ID) +
         "&redirect_uri=" + encodeURIComponent(redirectUri) +
         "&response_type=token" +
         "&scope=" + encodeURIComponent(SCOPES) +
-        "&prompt=select_account";
+        "&prompt=" + encodeURIComponent(promptMode) +
+        "&include_granted_scopes=true" +
+        "&state=" + encodeURIComponent(mode);
+
+      if (loginHint) {
+        authUrl += "&login_hint=" + encodeURIComponent(loginHint);
+      }
       window.location.replace(authUrl);
     }
   </script>
